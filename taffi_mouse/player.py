@@ -7,8 +7,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pyautogui
+import pydirectinput
 
 from .database import Database
+from .background import BackgroundBindingError, BackgroundInputDriver
 from .input_driver import SafeInputDriver
 from .models import Macro
 from .utils import is_corner_failsafe, screen_size
@@ -37,6 +39,9 @@ class Player:
         self.loop_count = 0
         self.running = False
         self.failure_message = ""
+        self.background_mode = False
+        self.emergency_reason = ""
+        self.binding_invalid = False
 
     def start(self, macro: Macro, events: List[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None) -> None:
         if self.thread and self.thread.is_alive():
@@ -45,15 +50,44 @@ class Player:
         self.pause_event.clear()
         self.loop_count = 0
         self.failure_message = ""
-        self.running = True
+        self.emergency_reason = ""
+        self.binding_invalid = False
         settings_snapshot = dict(settings if settings is not None else self.settings_provider())
+        self.background_mode = settings_snapshot.get("input_backend", "foreground") == "background"
+        if self.background_mode:
+            binding = settings_snapshot.get("background_binding")
+            if not isinstance(binding, dict):
+                raise BackgroundBindingError("本次启动尚未绑定目标窗口，请先打开目标软件并绑定。")
+            self.driver = BackgroundInputDriver(binding, self.stop_event)
+        else:
+            self.driver = SafeInputDriver(self.stop_event)
+        self.running = True
         self.thread = threading.Thread(target=self._run, args=(macro, list(events), settings_snapshot), daemon=True)
         self.thread.start()
 
-    def stop(self) -> None:
+    def request_emergency_stop(self, reason: str) -> None:
+        self.emergency_reason = self.emergency_reason or reason
+        self.failure_message = self.emergency_reason
+        self.stop_event.set()
+        self.pause_event.clear()
+
+    def stop(self, reason: str = "", emergency: bool = False) -> None:
+        if emergency:
+            self.request_emergency_stop(reason or "急停")
         self.stop_event.set()
         self.pause_event.clear()
         self.driver.release_all()
+
+    def _should_stop(self) -> bool:
+        if not self.stop_event.is_set() and is_corner_failsafe():
+            self.request_emergency_stop("触发屏幕角落急停")
+        return self.stop_event.is_set()
+
+    def _watch_emergency(self, finished: threading.Event) -> None:
+        while not finished.wait(0.02):
+            if self._should_stop():
+                self.driver.release_all()
+                return
 
     def toggle_pause(self) -> bool:
         if self.pause_event.is_set():
@@ -67,6 +101,9 @@ class Player:
         run_id: Optional[int] = None
         status = "finished"
         message = ""
+        finished = threading.Event()
+        watcher = threading.Thread(target=self._watch_emergency, args=(finished,), name="taffi-emergency", daemon=True)
+        watcher.start()
         try:
             try:
                 run_db = Database(self.db.path)
@@ -75,11 +112,14 @@ class Player:
                 logging.warning("运行记录创建失败: %s", exc)
             countdown = int(settings.get("countdown", 2))
             for remaining in range(countdown, 0, -1):
-                if self.stop_event.is_set():
+                if self._should_stop():
                     status = "stopped"
                     return
-                self.status_callback(f"{remaining} 秒后开始，请切到目标窗口")
-                time.sleep(1)
+                hint = "后台运行，可继续使用其他窗口" if self.background_mode else "请切到目标窗口"
+                self.status_callback(f"{remaining} 秒后开始，{hint}")
+                if not self._wait(1):
+                    status = "stopped"
+                    return
             playback_mode = str(settings.get("playback_mode", "single"))
             legacy_loop = bool(settings.get("loop", False))
             if playback_mode not in ("single", "count", "loop"):
@@ -102,13 +142,17 @@ class Player:
                     break
                 if playback_mode not in ("count", "loop") and not legacy_loop:
                     break
+                self.driver.release_all()
                 self._wait(float(settings.get("loop_interval", 0.4)))
             if self.stop_event.is_set():
                 status = "stopped"
                 message = self.failure_message
-        except pyautogui.FailSafeException:
-            status = "emergency"
-            message = "触发屏幕角落急停"
+        except (pyautogui.FailSafeException, pydirectinput.FailSafeException):
+            self.request_emergency_stop("触发屏幕角落急停")
+        except BackgroundBindingError as exc:
+            status = "error"
+            self.binding_invalid = True
+            self.failure_message = message = str(exc)
             self.status_callback(message)
         except Exception as exc:
             status = "error"
@@ -116,7 +160,12 @@ class Player:
             logging.exception("回放异常")
             self.status_callback(f"回放异常: {exc}")
         finally:
-            self.running = False
+            finished.set()
+            watcher.join(timeout=1)
+            if self.emergency_reason:
+                status = "emergency"
+                message = self.emergency_reason
+                self.status_callback(f"已急停：{message}")
             self.driver.release_all()
             if run_db is not None and run_id is not None:
                 try:
@@ -127,27 +176,36 @@ class Player:
                     run_db.close()
             if status == "finished":
                 self.status_callback("回放完成")
+            self.running = False
 
     def _wait(self, seconds: float) -> bool:
-        end = time.time() + max(0, seconds)
-        while time.time() < end:
-            if self.stop_event.is_set() or is_corner_failsafe():
-                self.stop_event.set()
+        end = time.monotonic() + max(0, seconds)
+        while True:
+            if self._should_stop():
                 return False
-            while self.pause_event.is_set() and not self.stop_event.is_set():
-                time.sleep(0.05)
-            time.sleep(0.02)
+            if self.pause_event.is_set():
+                paused_at = time.monotonic()
+                while self.pause_event.is_set():
+                    if self._should_stop():
+                        return False
+                    self.stop_event.wait(0.02)
+                end += time.monotonic() - paused_at
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return True
+            self.stop_event.wait(min(remaining, 0.02))
         return True
 
     def _wait_until(self, start: float, offset: float) -> bool:
         while True:
-            if self.stop_event.is_set() or is_corner_failsafe():
-                self.stop_event.set()
+            if self._should_stop():
                 return False
             if self.pause_event.is_set():
                 paused_at = time.time()
-                while self.pause_event.is_set() and not self.stop_event.is_set():
-                    time.sleep(0.05)
+                while self.pause_event.is_set():
+                    if self._should_stop():
+                        return False
+                    self.stop_event.wait(0.02)
                 start += time.time() - paused_at
             if time.time() - start >= offset:
                 return True
@@ -168,13 +226,25 @@ class Player:
             self._execute(event, scale_x, scale_y, settings)
 
     def _execute(self, event: Dict[str, Any], scale_x: float, scale_y: float, settings: Dict[str, Any]) -> None:
+        if self._should_stop():
+            return
+        if self.background_mode:
+            event = dict(event)
+            frame = event.get("window")
+            has_recorded_frame = isinstance(frame, dict) and frame.get("origin") and frame.get("size")
+            if not has_recorded_frame and "x" in event:
+                event["x"] = int(float(event["x"]) * scale_x)
+                event["y"] = int(float(event.get("y", 0)) * scale_y)
+            if not self.driver.begin_event(event):
+                return
+            scale_x = scale_y = 1.0
         kind = event.get("type")
         if kind == "move":
             self.driver.move_to(int(float(event.get("x", 0)) * scale_x), int(float(event.get("y", 0)) * scale_y))
         elif kind == "mouse":
             x = int(float(event.get("x", 0)) * scale_x)
             y = int(float(event.get("y", 0)) * scale_y)
-            if event.get("action") == "down" and settings.get("anchor_guard", True):
+            if event.get("action") == "down" and settings.get("anchor_guard", True) and not self.background_mode:
                 x, y = self._adjust_by_refs(x, y, settings)
             if event.get("action") == "down":
                 self.driver.mouse_down(x, y, str(event.get("button", "left")))
@@ -182,7 +252,11 @@ class Player:
                 self.driver.mouse_up(x, y, str(event.get("button", "left")))
         elif kind == "scroll":
             mul = int(settings.get("scroll_multiplier", 3))
-            self.driver.scroll(int(event.get("dy", 0)) * mul)
+            if self.background_mode:
+                self.driver.scroll(int(event.get("dy", 0)) * mul, int(event.get("dx", 0)) * mul,
+                                   event.get("x"), event.get("y"))
+            else:
+                self.driver.scroll(int(event.get("dy", 0)) * mul)
         elif kind == "key":
             if event.get("action") == "down":
                 self.driver.key_down(str(event.get("key", "")))
@@ -233,9 +307,12 @@ class Player:
         for attempt in range(retries + 1):
             if self.stop_event.is_set():
                 return
-            found = self.vision.find_file(path, threshold)
+            found = self._find_image(path, threshold)
             if found:
-                self.driver.click(found[0], found[1])
+                if self.background_mode:
+                    self.driver.click_client(found[0], found[1])
+                else:
+                    self.driver.click(found[0], found[1])
                 self.status_callback(f"识图点击: {image_name} {found[2]:.0%}")
                 return
             if attempt < retries:
@@ -258,7 +335,7 @@ class Player:
         for attempt in range(retries + 1):
             if self.stop_event.is_set():
                 return
-            found = self.vision.find_file(path, threshold)
+            found = self._find_image(path, threshold)
             if found:
                 self.status_callback(f"校验通过: {image_name} {found[2]:.0%}")
                 return
@@ -272,3 +349,9 @@ class Player:
         self.failure_message = message
         self.status_callback(message)
         self.stop_event.set()
+
+    def _find_image(self, path: Path, threshold: float) -> Optional[Tuple[int, int, float]]:
+        if self.background_mode:
+            template = self.vision.load_template(path)
+            return self.vision.find(self.driver.screenshot(), template, threshold) if template is not None else None
+        return self.vision.find_file(path, threshold)

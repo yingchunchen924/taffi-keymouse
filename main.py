@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import traceback
+import sys
 from pathlib import Path
 from tkinter import messagebox
 
@@ -8,6 +9,11 @@ from taffi_mouse.paths import LOG_DIR, ensure_dirs
 
 
 def main() -> None:
+    if len(sys.argv) == 3 and sys.argv[1] == "--diagnose-binding":
+        from taffi_mouse.background import write_binding_diagnostics
+
+        write_binding_diagnostics(sys.argv[2])
+        return
     ensure_dirs()
     try:
         from taffi_mouse.app3 import Taffi3App

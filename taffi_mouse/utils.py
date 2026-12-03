@@ -9,6 +9,8 @@ from typing import Any, Dict, Optional, Tuple
 
 import pyautogui
 
+from .keycodes import keypad_from_key, key_display_name
+
 try:
     import win32api
 except Exception:
@@ -120,6 +122,9 @@ def write_clipboard_text(text: str) -> bool:
 
 
 def key_name(key: Any) -> str:
+    keypad = keypad_from_key(key)
+    if keypad:
+        return keypad
     try:
         if hasattr(key, "char") and key.char:
             char = str(key.char)
@@ -151,13 +156,16 @@ def key_name(key: Any) -> str:
 
 def is_corner_failsafe(margin: int = 3) -> bool:
     try:
-        x, y = pyautogui.position()
-        w, h = screen_size()
-        return (
-            (x <= margin and y <= margin)
-            or (x <= margin and y >= h - margin)
-            or (x >= w - margin and y <= margin)
-            or (x >= w - margin and y >= h - margin)
+        x, y = win32api.GetCursorPos() if win32api else pyautogui.position()
+        if win32api:
+            rectangles = [item[2] for item in win32api.EnumDisplayMonitors()]
+        else:
+            w, h = screen_size()
+            rectangles = [(0, 0, w, h)]
+        return any(
+            (abs(x - left) <= margin or abs(x - (right - 1)) <= margin)
+            and (abs(y - top) <= margin or abs(y - (bottom - 1)) <= margin)
+            for left, top, right, bottom in rectangles
         )
     except Exception:
         return False
@@ -193,7 +201,7 @@ def event_summary(index: int, event: Dict[str, Any]) -> str:
     if kind == "scroll":
         return f"{index + 1:04d} 滚轮 dy={event.get('dy', 0)} {t}"
     if kind == "key":
-        return f"{index + 1:04d} 按键{event.get('action', '')} {event.get('key', '')} {t}"
+        return f"{index + 1:04d} 按键{event.get('action', '')} {key_display_name(event.get('key', ''))} {t}"
     if kind == "text":
         text = str(event.get("text", "")).replace("\n", "\\n")
         return f"{index + 1:04d} 输入文本 {text[:32]} {t}"

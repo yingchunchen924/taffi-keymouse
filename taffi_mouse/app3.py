@@ -13,6 +13,7 @@ from pynput import keyboard as pynput_keyboard
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from . import APP_DISPLAY_NAME, APP_VERSION
+from .background import BackgroundError, BackgroundBindingError, BackgroundInputDriver, WindowBindingSession, list_target_windows, snapshot_window, window_under_pointer
 from .database import Database
 from .models import Macro, MacroFolder, ReferenceImage
 from .paths import DB_PATH, EXPORT_DIR, ICON_ICO, ICON_PNG, LOG_DIR, ensure_dirs
@@ -125,6 +126,9 @@ class Taffi3App:
             if isinstance(stored_folder_state, dict)
         } if isinstance(stored_folder_state, dict) else {}
         self.current_macro: Optional[Macro] = None
+        self.binding_session = WindowBindingSession()
+        saved_modes = self.db.get_setting("background_modes", {})
+        self.background_modes = saved_modes if isinstance(saved_modes, dict) else {}
         self.events: List[Dict[str, Any]] = []
         self.references: List[ReferenceImage] = []
         self.state = STATE_IDLE
@@ -161,6 +165,10 @@ class Taffi3App:
         self.playback_mode_var = tk.StringVar(value=str(self.setting("playback_mode", "single")))
         self.playback_count_var = tk.IntVar(value=int(self.setting("playback_count", 3)))
         self.mode_summary_var = tk.StringVar(value="回放：单次")
+        self.input_backend_var = tk.StringVar(value=str(self.setting("input_backend", "background")))
+        if self.input_backend_var.get() not in ("background", "foreground"):
+            self.input_backend_var.set("background")
+        self.target_summary_var = tk.StringVar(value="本次启动尚未绑定目标窗口")
         self.anchor_guard_var = tk.BooleanVar(value=bool(self.setting("anchor_guard", True)))
         self.topmost_var = tk.BooleanVar(value=bool(self.setting("topmost", False)))
         self.dark_mode_var = tk.BooleanVar(value=self.theme_mode == "dark")
@@ -192,6 +200,7 @@ class Taffi3App:
         self.apply_topmost()
         self.install_hotkeys()
         self.ensure_welcome_macro()
+        self.apply_saved_backend_for_current_macro()
         self.refresh_all()
         self.root.after(250, self.tick)
         if not self.safe_confirm_var.get():
@@ -329,7 +338,7 @@ class Taffi3App:
         footer = tk.Frame(main, bg=self.colors["bg"])
         footer.grid(row=4, column=0, sticky="ew", pady=(6, 0))
         tk.Label(footer, textvariable=self.message_var, bg=self.colors["bg"], fg=self.colors["muted"], font=("Microsoft YaHei UI", 9)).pack(side="left")
-        tk.Label(footer, text="急停: Ctrl+Shift+F12 或把鼠标移到屏幕角落", bg=self.colors["bg"], fg=self.colors["red"], font=("Microsoft YaHei UI", 9, "bold")).pack(side="right")
+        tk.Label(footer, text="前台 / 后台急停: Esc 或将鼠标移到屏幕角落", bg=self.colors["bg"], fg=self.colors["red"], font=("Microsoft YaHei UI", 9, "bold")).pack(side="right")
 
     def build_action_panel(self, parent: tk.Frame) -> None:
         panel = tk.Frame(parent, bg=self.colors["panel"], highlightbackground=self.colors["line"], highlightthickness=1)
@@ -421,7 +430,204 @@ class Taffi3App:
         tk.Checkbutton(bottom, text="坐标保险", variable=self.anchor_guard_var, bg=self.colors["panel"], fg=self.colors["ink"], activebackground=self.colors["panel"], activeforeground=self.colors["ink"], selectcolor=self.colors["mode_bg"]).pack(side="left", padx=(0, 8))
         tk.Checkbutton(bottom, text="窗口置顶", variable=self.topmost_var, command=self.apply_topmost, bg=self.colors["panel"], fg=self.colors["ink"], activebackground=self.colors["panel"], activeforeground=self.colors["ink"], selectcolor=self.colors["mode_bg"]).pack(side="left", padx=(0, 8))
         tk.Checkbutton(bottom, text="夜间模式", variable=self.dark_mode_var, command=self.toggle_theme, bg=self.colors["panel"], fg=self.colors["ink"], activebackground=self.colors["panel"], activeforeground=self.colors["ink"], selectcolor=self.colors["mode_bg"]).pack(side="left", padx=(0, 8))
+        backend_row = tk.Frame(panel, bg=self.colors["panel"])
+        backend_row.pack(fill="x", padx=12, pady=(0, 8))
+        self.backend_buttons = []
+        for label, value in (("后台回放（不占鼠标）", "background"), ("前台回放（原版兼容）", "foreground")):
+            radio = tk.Radiobutton(backend_row, text=label, value=value, variable=self.input_backend_var,
+                                   command=lambda selected=value: self.select_input_backend(selected), bg=self.colors["panel"], fg=self.colors["ink"],
+                                   activebackground=self.colors["panel"], activeforeground=self.colors["ink"],
+                                   selectcolor=self.colors["input"], font=("Microsoft YaHei UI", 9))
+            radio.pack(side="left", padx=(0, 8))
+            self.backend_buttons.append(radio)
+        self.btn_bind = self.small_button(backend_row, "绑定目标窗口", self.show_background_binding, self.colors["blue"])
+        self.btn_bind.pack(side="left", padx=(0, 8))
+        tk.Label(backend_row, textvariable=self.target_summary_var, bg=self.colors["panel"], fg=self.colors["muted"],
+                 font=("Microsoft YaHei UI", 8), anchor="w").pack(side="left", fill="x", expand=True)
         self.update_playback_mode_ui()
+        self.update_target_summary()
+
+    def current_background_binding(self) -> Optional[Dict[str, Any]]:
+        return self.binding_session.current()
+
+    def update_target_summary(self) -> None:
+        if self.input_backend_var.get() == "foreground":
+            self.target_summary_var.set("原有前台回放，会占用鼠标和键盘")
+        else:
+            binding = self.current_background_binding()
+            self.target_summary_var.set(f"本次已绑定：{str(binding.get('title', '窗口'))[:38]}" if binding else
+                                        ("目标已失效，请重新绑定" if self.binding_session.invalid_reason else "本次启动尚未绑定目标窗口"))
+
+    def select_input_backend(self, value: str) -> None:
+        if value not in ("background", "foreground"):
+            return
+        if self.state != STATE_IDLE:
+            self.input_backend_var.set(self.background_modes.get(str(self.current_macro.id), "background") if self.current_macro else "background")
+            return
+        self.input_backend_var.set(value)
+        self.db.set_setting("input_backend", value)
+        if self.current_macro:
+            self.background_modes[str(self.current_macro.id)] = value
+            self.db.set_setting("background_modes", self.background_modes)
+        self.update_target_summary()
+
+    def apply_saved_backend_for_current_macro(self) -> None:
+        if self.current_macro:
+            default = str(self.setting("input_backend", "background"))
+            value = self.background_modes.get(str(self.current_macro.id), default)
+            self.input_backend_var.set(value if value in ("background", "foreground") else "background")
+        self.update_target_summary()
+
+    def show_background_binding(self) -> None:
+        if self.state != STATE_IDLE or not self.current_macro:
+            self.message("请先选择脚本，并停止录制或回放")
+            return
+        macro_id = self.current_macro.id
+        dlg = tk.Toplevel(self.root)
+        dlg.title("绑定后台目标窗口")
+        dlg.geometry("820x490")
+        dlg.minsize(700, 440)
+        dlg.configure(bg=self.colors["panel"])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        tk.Label(dlg, text="选择本次运行要操作的窗口", bg=self.colors["panel"], fg=self.colors["ink"],
+                 font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w", padx=18, pady=(16, 8))
+        tk.Label(dlg, text="本次打开塔菲只需绑定一次；切换脚本和重复回放共用，退出后需要重新绑定。\n"
+                 "旧脚本绑定时请将目标摆回原位置和大小。目标未打开或已关闭时，请打开后重新绑定。\n"
+                 "找不到窗口时，点“指向窗口绑定”，在 3 秒内把鼠标移到目标内容区域，无需点击。",
+                 bg=self.colors["panel"], fg=self.colors["muted"], justify="left",
+                 font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=18, pady=(0, 10))
+        body = tk.Frame(dlg, bg=self.colors["panel"])
+        body.pack(fill="both", expand=True, padx=18)
+        box = tk.Listbox(body, bg=self.colors["input"], fg=self.colors["ink"], selectbackground=self.colors["select"],
+                         selectforeground="white", font=("Microsoft YaHei UI", 10), exportselection=False)
+        box.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=box.yview)
+        scrollbar.pack(side="right", fill="y")
+        box.configure(yscrollcommand=scrollbar.set)
+        windows: List[Dict[str, Any]] = []
+        refresh_job: Optional[str] = None
+        pick_job: Optional[str] = None
+        closed = False
+        picking = False
+
+        def close() -> None:
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            for job in (refresh_job, pick_job):
+                if job:
+                    try:
+                        self.root.after_cancel(job)
+                    except tk.TclError:
+                        pass
+            dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", close)
+
+        def refresh() -> None:
+            if closed or picking:
+                return
+            selection = box.curselection()
+            selected_hwnd = windows[selection[0]]["hwnd"] if selection and selection[0] < len(windows) else None
+            try:
+                found = list_target_windows()
+                current = self.current_background_binding()
+                preferred = selected_hwnd or (current.get("hwnd") if current else None)
+                found.sort(key=lambda info: (bool(info.get("bind_error")), str(info.get("title", ""))))
+                previous_rows = box.get(0, "end")
+                rows = []
+                for info in found:
+                    process = Path(info.get("process", "")).name
+                    state = f"  [暂不可绑定：{info['bind_error']}]" if info.get("bind_error") else ""
+                    rows.append(f"{info['title']}  |  {process or info.get('class', '窗口')}{state}")
+                windows[:] = found
+                if tuple(rows) != previous_rows:
+                    position = box.yview()[0]
+                    box.delete(0, "end")
+                    for row in rows:
+                        box.insert("end", row)
+                    box.yview_moveto(position)
+                index = next((i for i, info in enumerate(windows) if info["hwnd"] == preferred), None)
+                box.selection_clear(0, "end")
+                if index is not None:
+                    box.selection_set(index)
+                elif windows and selected_hwnd is None:
+                    box.selection_set(0)
+                summary.set(f"找到 {len(windows)} 个窗口 · 自动刷新中；最小化和权限受限窗口也会显示")
+                if not windows:
+                    hint.set("目标窗口未打开。请先打开目标软件，再选择窗口重新绑定；列表会自动刷新。")
+            except Exception as exc:
+                hint.set(f"读取窗口列表失败：{exc}")
+                logging.exception("读取绑定候选窗口失败")
+
+        def poll() -> None:
+            nonlocal refresh_job
+            if closed:
+                return
+            refresh()
+            refresh_job = self.root.after(1500, poll)
+
+        def save_binding(info: Dict[str, Any]) -> None:
+            if self.state != STATE_IDLE or not self.current_macro or self.current_macro.id != macro_id:
+                raise BackgroundError("当前脚本发生变化，请关闭此窗口后重新绑定。")
+            self.binding_session.bind(info)
+            self.select_input_backend("background")
+            self.update_target_summary()
+            self.message(f"本次已绑定：{info['title']}。切换脚本或再次回放可直接复用。")
+            close()
+
+        def bind() -> None:
+            selection = box.curselection()
+            if not selection or not windows:
+                hint.set("请先在列表中选择窗口，再点“绑定所选窗口”；找不到时用“指向窗口绑定”。")
+                return
+            try:
+                info = snapshot_window(int(windows[selection[0]]["hwnd"]))
+                save_binding(info)
+            except Exception as exc:
+                hint.set(str(exc))
+                logging.warning("绑定目标窗口失败: %s", exc)
+
+        def finish_pick() -> None:
+            nonlocal picking, pick_job
+            if closed:
+                return
+            picking = False
+            pick_job = None
+            try:
+                save_binding(window_under_pointer())
+            except Exception as exc:
+                dlg.deiconify()
+                dlg.grab_set()
+                hint.set(f"指向绑定失败：{exc}。请重试，并将鼠标移到目标软件内容区域。")
+                self.message("未绑定窗口，可重新选择目标")
+
+        def pick_window() -> None:
+            nonlocal picking, pick_job
+            if picking or closed:
+                return
+            picking = True
+            dlg.grab_release()
+            dlg.withdraw()
+            self.message("3 秒内把鼠标移到目标窗口内容区域，保持不动，无需点击")
+            pick_job = self.root.after(3000, finish_pick)
+
+        box.bind("<Double-Button-1>", lambda _event: bind())
+
+        summary = tk.StringVar(value="正在读取窗口…")
+        tk.Label(dlg, textvariable=summary, bg=self.colors["panel"], fg=self.colors["muted"],
+                 font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=18, pady=(8, 0))
+        hint = tk.StringVar(value="选择列表中的窗口后绑定，或双击该窗口名称。目标最小化时请先还原。")
+        tk.Label(dlg, textvariable=hint, wraplength=770, bg=self.colors["panel"], fg=self.colors["muted"],
+                 justify="left", font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=18, pady=10)
+        actions = tk.Frame(dlg, bg=self.colors["panel"])
+        actions.pack(fill="x", padx=18, pady=(0, 16))
+        self.small_button(actions, "刷新窗口", refresh, self.colors["slate"]).pack(side="left")
+        self.small_button(actions, "指向窗口绑定（3秒）", pick_window, self.colors["purple"]).pack(side="left", padx=(8, 0))
+        self.small_button(actions, "绑定所选窗口", bind, self.colors["blue"]).pack(side="right")
+        poll()
 
     def build_tabs(self, parent: tk.Frame) -> None:
         self.notebook = ttk.Notebook(parent)
@@ -442,7 +648,7 @@ class Taffi3App:
             ("1. 新建脚本", "左侧点击“新建”，给脚本起一个容易看懂的名字。"),
             ("2. 开始录制", "点击顶部“开始录制”，切到目标窗口，正常操作鼠标和键盘。"),
             ("3. 停止并回放", "回到塔菲键鼠点击“停止”，检查步骤后点击“开始回放”。"),
-            ("安全提醒", "不要录制密码、验证码、支付信息。跑偏时按 Ctrl+Shift+F12 急停。"),
+            ("安全提醒", "不要录制密码、验证码、支付信息。前台 / 后台均可按 Esc 或将鼠标移到屏幕角落急停。"),
         ]
         for index, (title, text) in enumerate(cards):
             card = self.info_card(tab, title, text)
@@ -656,6 +862,10 @@ class Taffi3App:
             playback_count = 1
             self.playback_count_var.set(playback_count)
         self.db.set_setting("playback_mode", mode)
+        self.db.set_setting("input_backend", self.input_backend_var.get())
+        if self.current_macro:
+            self.background_modes[str(self.current_macro.id)] = self.input_backend_var.get()
+            self.db.set_setting("background_modes", self.background_modes)
         self.db.set_setting("playback_count", playback_count)
         self.db.set_setting("loop", mode == "loop")
         self.db.set_setting("anchor_guard", bool(self.anchor_guard_var.get()))
@@ -926,6 +1136,7 @@ class Taffi3App:
         self.current_macro = macro
         self.events = []
         self.anchor_point = None
+        self.apply_saved_backend_for_current_macro()
         self.current_var.set(f"当前: {macro.name}")
         self.refresh_all()
         self.message(f"已创建脚本: {macro.name}")
@@ -1022,6 +1233,7 @@ class Taffi3App:
         if not macro:
             return
         self.current_macro = macro
+        self.apply_saved_backend_for_current_macro()
         self.events = self.repo.load_events(macro.id)
         self.current_var.set(f"当前: {macro.name}")
         self.refresh_events()
@@ -1328,6 +1540,8 @@ class Taffi3App:
             self.message("已停止回放")
 
     def start_playback(self) -> None:
+        if self.state != STATE_IDLE or (self.player.thread and self.player.thread.is_alive()):
+            return
         if not self.current_macro:
             self.message("请先选择或新建脚本")
             return
@@ -1339,6 +1553,28 @@ class Taffi3App:
             messagebox.showerror("脚本检测未通过", "\n".join(check["lines"]))
             self.message("检测未通过，已阻止回放")
             return
+        settings = self.player_settings()
+        if settings["input_backend"] == "background":
+            try:
+                binding = self.binding_session.require()
+                settings["background_binding"] = binding
+                driver = BackgroundInputDriver(binding)
+                width, height = screen_size()
+                driver.preflight(
+                    self.events,
+                    width / self.current_macro.screen_width if self.current_macro.screen_width else 1.0,
+                    height / self.current_macro.screen_height if self.current_macro.screen_height else 1.0,
+                )
+            except BackgroundBindingError as exc:
+                self.binding_session.clear(str(exc))
+                self.update_target_summary()
+                self.message(str(exc))
+                messagebox.showwarning("需要重新绑定目标窗口", str(exc), parent=self.root)
+                self.show_background_binding()
+                return
+            except Exception as exc:
+                messagebox.showerror("后台回放暂不能开始", str(exc), parent=self.root)
+                return
         self.save_settings()
         mode = self.playback_mode_var.get()
         if mode == "count":
@@ -1347,8 +1583,20 @@ class Taffi3App:
             self.message("准备一直循环回放，需要停止时点击“停止回放”")
         else:
             self.message("准备单次回放，请切到目标窗口")
-        self.set_state(STATE_PLAYING)
-        self.player.start(self.current_macro, self.events, self.player_settings())
+        try:
+            self.player.start(self.current_macro, self.events, settings)
+            self.set_state(STATE_PLAYING)
+            if settings["input_backend"] == "background":
+                self.message("准备后台回放，鼠标和前台窗口可继续使用")
+        except BackgroundBindingError as exc:
+            self.binding_session.clear(str(exc))
+            self.set_state(STATE_IDLE)
+            self.update_target_summary()
+            self.message(str(exc))
+            messagebox.showwarning("需要重新绑定目标窗口", str(exc), parent=self.root)
+        except Exception as exc:
+            self.set_state(STATE_IDLE)
+            messagebox.showerror("无法开始回放", str(exc), parent=self.root)
 
     def pause_playback(self) -> None:
         if self.state not in (STATE_PLAYING, STATE_PAUSED):
@@ -1638,6 +1886,9 @@ class Taffi3App:
             STATE_PAUSED: (self.colors["state_paused_bg"], self.colors["state_paused_line"], self.colors["state_paused_fg"], "Ⅱ", "回放已暂停", "点击“继续”恢复，或点击“停止回放”结束。"),
         }[self.state]
         bg, line, accent, icon, title, hint = data
+        if self.state == STATE_PLAYING and self.player.background_mode:
+            title = "正在后台回放 · 不占用鼠标"
+            hint = "可以操作其他窗口；保持目标窗口还原。Esc 或鼠标移到屏幕角落均可急停。"
         if self.state in (STATE_RECORDING, STATE_PLAYING) and self.pulse_on:
             bg = self.colors["panel"]
         self.status_panel.configure(bg=bg, highlightbackground=line)
@@ -1665,6 +1916,10 @@ class Taffi3App:
         self.button_state(self.btn_pause, self.state in (STATE_PLAYING, STATE_PAUSED))
         self.button_state(self.btn_save, has_macro and self.state == STATE_IDLE)
         self.button_state(self.btn_check, has_macro and self.state == STATE_IDLE)
+        self.button_state(self.btn_bind, has_macro and self.state == STATE_IDLE)
+        for radio in self.backend_buttons:
+            radio.configure(state="normal" if self.state == STATE_IDLE else "disabled")
+        self.update_target_summary()
         if self.state == STATE_RECORDING:
             self.btn_record.configure(bg=self.colors["state_recording_bg"], fg=self.colors["red"], disabledforeground=self.colors["red"])
             self.btn_stop.configure(bg=self.colors["red"], fg="white")
@@ -1719,6 +1974,8 @@ class Taffi3App:
             playback_count = 1
         ref_map = {r.name: r.file_path for r in self.references if Path(r.file_path).exists()}
         return {
+            "input_backend": self.input_backend_var.get(),
+            "background_binding": self.current_background_binding(),
             "playback_mode": mode,
             "playback_count": playback_count,
             "loop": mode == "loop",
@@ -1772,22 +2029,34 @@ class Taffi3App:
     def apply_topmost(self) -> None:
         self.root.attributes("-topmost", bool(self.topmost_var.get()))
 
-    def emergency_stop(self) -> None:
+    def request_emergency_stop(self, reason: str = "Esc 急停") -> None:
+        if self.state not in (STATE_RECORDING, STATE_PLAYING, STATE_PAUSED) and not self.player.running:
+            return
+        # Signal immediately in the keyboard hook; stopping must not wait on Tk's event queue.
+        self.player.request_emergency_stop(reason)
+        self.recorder.running = False
+        self.root.after(0, lambda: self.emergency_stop(reason))
+
+    def emergency_stop(self, reason: str = "Esc 急停") -> None:
+        was_recording = self.state == STATE_RECORDING
         self.recorder.stop()
-        self.player.stop()
+        self.player.stop(reason=reason, emergency=True)
         self.set_state(STATE_IDLE)
+        if was_recording:
+            self.save_events()
         self.refresh_runs()
-        self.message("急停已触发")
+        self.message(f"已急停：{reason}")
 
     def install_hotkeys(self) -> None:
         try:
             self.hotkeys = pynput_keyboard.GlobalHotKeys(
                 {
-                    "<ctrl>+<shift>+<f12>": lambda: self.root.after(0, self.emergency_stop),
+                    "<esc>": self.request_emergency_stop,
                     "<ctrl>+<shift>+r": lambda: self.root.after(0, self.start_recording),
                     "<ctrl>+<shift>+b": lambda: self.root.after(0, self.start_playback),
                     "<ctrl>+<shift>+p": lambda: self.root.after(0, self.pause_playback),
-                }
+                },
+                win32_event_filter=lambda _msg, data: not (int(data.flags) & 0x10),
             )
             self.hotkeys.daemon = True
             self.hotkeys.start()
@@ -1804,8 +2073,9 @@ class Taffi3App:
         tk.Label(dlg, text="塔菲键鼠安全说明", bg=self.colors["bg"], fg=self.colors["ink"], font=("Microsoft YaHei UI", 18, "bold")).pack(pady=(22, 8))
         text = (
             "塔菲键鼠会在录制时监听键盘和鼠标，并在回放时模拟你的操作。\n\n"
-            "软件本地运行，不隐藏、不自启动、不安装证书、不修改系统代理、不注入其他进程。\n\n"
-            "请不要录制密码、验证码、支付信息。脚本跑偏时按 Ctrl+Shift+F12 或把鼠标移到屏幕角落急停。"
+            "后台模式向绑定窗口发送普通 Windows 窗口消息，不移动鼠标或抢前台焦点，也不注入目标进程。"
+            "目标程序可以选择忽略这些消息；受保护游戏、DirectX 窗口和部分插件不保证兼容。\n\n"
+            "请不要录制密码、验证码、支付信息。前台和后台回放都可按 Esc 或把鼠标移到屏幕角落急停。"
         )
         tk.Label(dlg, text=text, bg=self.colors["bg"], fg=self.colors["ink"], justify="left", wraplength=500, font=("Microsoft YaHei UI", 10)).pack(padx=24, pady=8)
 
@@ -1829,8 +2099,13 @@ class Taffi3App:
             self.pulse_on = False
             self.apply_activity_state()
         if self.state in (STATE_PLAYING, STATE_PAUSED) and not self.player.running:
+            invalid_binding = self.player.binding_invalid
+            if invalid_binding:
+                self.binding_session.clear(self.player.failure_message)
             self.set_state(STATE_IDLE)
             self.refresh_runs()
+            if invalid_binding:
+                messagebox.showwarning("需要重新绑定目标窗口", self.player.failure_message, parent=self.root)
         self.root.after(250, self.tick)
 
     def on_close(self) -> None:
